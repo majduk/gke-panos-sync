@@ -71,7 +71,9 @@ Normal updates go to the **Active firewall only** — the Passive peer is only w
 ├── deploy/
 │   ├── k8s/                  # RBAC, Secret template, controller Deployment, ValidatingAdmissionPolicy, sample Job
 │   ├── panos/                # SCM Pro / PAN-OS DAG policy example
-│   └── terraform/gcp/        # Terraform stack + deploy.sh / verify.sh / destroy.sh scripts
+│   └── terraform/
+│       ├── gcp/              # Terraform stack (GKE + 2-VM mock PAN-OS HA) + deploy/verify/destroy scripts
+│       └── gcp-byol-vmseries/# Terraform stack (single unlicensed PAN-OS 11.1 BYOL VM) + deploy/destroy scripts
 ├── Dockerfile                # Multi-stage distroless non-root images (controller, wait-for-fw)
 └── Makefile                  # Local build, race-checked tests, demo, interactive sim targets
 ```

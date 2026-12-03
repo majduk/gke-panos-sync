@@ -1,15 +1,16 @@
 # Proof of Concept Examples
 
-This guide covers two ways to try the controller and `wait-for-fw` init-container gate:
+This guide covers three ways to try the controller and `wait-for-fw` init-container gate:
 
 1. [Example 1: Local Dry Run (Zero Cluster Required)](#example-1-local-dry-run-zero-cluster-required) — run the in-memory mock PAN-OS HA pair and controller locally.
 2. [Example 2: GKE Run (GCP Sandbox + 2-VM Simulated PAN-OS HA Pair)](#example-2-gke-run-gcp-sandbox--2-vm-simulated-pan-os-ha-pair) — deploy a real GKE Standard cluster, two simulated PAN-OS HA VMs, and an Active/Standby Internal Passthrough NLB via Terraform.
+3. [Example 3: Real PAN-OS 11.1 VM-Series (Single Unlicensed BYOL VM on GCP)](#example-3-real-pan-os-111-vm-series-single-unlicensed-byol-vm-on-gcp) — deploy a single private, unlicensed Palo Alto Networks VM-Series BYOL firewall (zero third-party Marketplace software fee) to test real PAN-OS XML-API integration over IAP tunnels.
 
-> To deploy against an existing GKE cluster and real PAN-OS VM-Series firewalls, see [README.md](README.md#quick-start).
+> To deploy against an existing GKE cluster and licensed production PAN-OS VM-Series firewalls, see [README.md](README.md#quick-start).
 
 ### Default Sample DAG Egress Rules (`mock-panos`)
 
-Both examples use the prefix `k8s.cl_<cluster>.ns_`. Unmatched traffic fails closed with HTTP `403` (`gke-default-deny`), and an unmanaged static entry (`10.192.17.99 → manual.ops.jumphost`) is pre-seeded to verify prefix isolation.
+Examples 1 and 2 use the prefix `k8s.cl_<cluster>.ns_`. Unmatched traffic fails closed with HTTP `403` (`gke-default-deny`), and an unmanaged static entry (`10.192.17.99 → manual.ops.jumphost`) is pre-seeded to verify prefix isolation.
 
 | Namespace | Required DAG Tag | Rule Name | Allowed FQDNs |
 | :--- | :--- | :--- | :--- |
@@ -190,3 +191,150 @@ kubectl -n billing logs job/billing-invoice-sync -c wait-for-pan-tag
   ```
 - **Tail controller logs:** `kubectl -n pan-dag-system logs -f deployment/pan-dag-controller`
 - **Cleanup:** `kubectl -n billing delete job demo-billing-job`
+
+---
+
+## Example 3: Real PAN-OS 11.1 VM-Series (Single Unlicensed BYOL VM on GCP)
+
+The standalone Terraform stack in [deploy/terraform/gcp-byol-vmseries/](deploy/terraform/gcp-byol-vmseries/) deploys a single private Palo Alto Networks **VM-Series BYOL** instance from the official public image project (`paloaltonetworksgcp-public`, `vmseries-flex-byol` license). Because it uses the BYOL image without a Marketplace PAYG bundle, there is **zero third-party software license charge** — only standard Compute Engine and Cloud NAT costs apply.
+
+- **Network & access:** Dedicated private management VPC `vpc-pan-byol-mgmt` (`10.200.0.0/28`), Cloud Router + Cloud NAT (outbound-only), **zero public IPs**, and an ingress firewall rule permitting `TCP/22` and `TCP/443` **strictly from IAP (`35.235.240.0/20`)**. `nic0` remains the PAN-OS management interface (`10.200.0.5`) so `gcloud compute start-iap-tunnel` works directly.
+- **Optional dataplane NICs:** Set `ENABLE_DATAPLANE_NICS=true` to also provision `vpc-pan-byol-untrust` (`10.200.1.0/28` + Cloud NAT) and `vpc-pan-byol-trust` (`10.200.2.0/28`), attach `nic1`/`nic2`, and enable IP forwarding for L3/L4 egress tests.
+- **Optional project-scoped org-policy overrides (`MANAGE_ORG_POLICIES=true`, default):** Designed for restricted GCP sandbox/enterprise organizations (`roles/orgpolicy.policyAdmin` required). Narrowly overrides only this project:
+  - `compute.trustedImageProjects`: merges `projects/paloaltonetworksgcp-public` with inherited parent values (`inherit_from_parent = true`).
+  - `compute.requireShieldedVm`: `false` (avoids Secure Boot rejections on BYOL images).
+  - `compute.requireOsLogin`: `false` (PAN-OS bootstraps the `admin` SSH key via instance metadata `ssh-keys`, not OS Login).
+  - `compute.vmCanIpForward`: allowed only when `ENABLE_DATAPLANE_NICS=true`.
+  - `compute.vmExternalIpAccess`: left untouched (no external IPs are created).
+  - Pass `MANAGE_ORG_POLICIES=false` if your organization does not enforce these constraints or you prefer managing them outside Terraform.
+- **SSH key hygiene:** `deploy.sh` generates an RSA-4096 keypair **outside the repository** (`~/.ssh/pan-byol-poc` by default, override via `SSH_KEY_FILE`) and writes local deployment parameters to the gitignored `deploy/terraform/gcp-byol-vmseries/terraform.tfvars` (`0600`).
+
+### Unlicensed BYOL Capabilities & Limitations
+
+| Feature | Unlicensed BYOL | Notes |
+| :--- | :--- | :--- |
+| WebUI / CLI / XML API (`type=op`, config) | Yes | Full management plane is reachable after first boot (~5–10 min). |
+| Basic L3/L4 forwarding, NAT, Security Policy | Yes | Requires `ENABLE_DATAPLANE_NICS=true`; subject to low unlicensed capacity limits. |
+| Custom URL Categories (SNI/CN lists) | Yes | Static custom URL lists do not require a PAN-DB license. |
+| Dynamic Address Groups (`type=user-id`) | Yes | Verified on PAN-OS 11.1.15: `<register>`/`<unregister>` immediately populate/remove DAG members with no commit. Note that PAN-OS displays `members: (not in use)` until a DAG is referenced by at least one committed security policy rule. |
+| Traffic / Threat / URL Logs | No | Local Monitor logs stay empty; use `show session all` and rule hit counts instead. |
+| Active/Passive HA | No | Requires licensed unique serial numbers/UUIDs; omit `--peer-b-url` so the controller runs in standalone mode. |
+
+> To unlock traffic logs, full DAG/App-ID features, or an Active/Passive HA pair later, apply a temporary evaluation or Software NGFW Flex auth code in the firewall WebUI under **Device → Licenses**.
+
+### 1. Deploy the Standalone BYOL Firewall
+
+Optional — list current PAN-OS 11.1 BYOL images before deploying (default in Terraform is `projects/paloaltonetworksgcp-public/global/images/vmseries-flex-byol-11115`):
+```bash
+export GCP_ACCOUNT="<your-account>@example.com"
+gcloud auth login "${GCP_ACCOUNT}"
+
+gcloud compute images list \
+  --project=paloaltonetworksgcp-public \
+  --filter="name~vmseries-flex-byol-111" \
+  --format="table(name,family,status)" \
+  --account="${GCP_ACCOUNT}"
+```
+
+Provision a dedicated project (or reuse an existing one by exporting `PROJECT_ID="<your-gcp-project-id>"`):
+```bash
+# Optional overrides: PROJECT_ID, REGION, ZONE, MACHINE_TYPE, PANOS_IMAGE,
+#                     ENABLE_DATAPLANE_NICS=true, MANAGE_ORG_POLICIES=false,
+#                     SSH_KEY_FILE, FOLDER_ID, ORG_ID, BILLING_ACCOUNT
+./deploy/terraform/gcp-byol-vmseries/scripts/deploy.sh
+```
+
+Wait **5–10 minutes** for PAN-OS first-time initialization to finish before opening tunnels.
+
+### 2. Set the `admin` Password & Generate an XML-API Key (via IAP)
+
+```bash
+export PROJECT_ID="<your-gcp-project-id>"
+export ZONE="europe-west1-b"
+
+# Terminal 1: Open IAP tunnel for SSH (TCP/22 -> 127.0.0.1:2222)
+gcloud compute start-iap-tunnel pan-byol-01 22 \
+  --local-host-port=127.0.0.1:2222 \
+  --zone="${ZONE}" --project="${PROJECT_ID}" --account="${GCP_ACCOUNT}"
+
+# Terminal 2: Open IAP tunnel for HTTPS / XML API (TCP/443 -> 127.0.0.1:8443)
+gcloud compute start-iap-tunnel pan-byol-01 443 \
+  --local-host-port=127.0.0.1:8443 \
+  --zone="${ZONE}" --project="${PROJECT_ID}" --account="${GCP_ACCOUNT}"
+```
+
+In **Terminal 3**, SSH in as `admin` (using the RSA key outside the repo) and set a strong password:
+```bash
+ssh -i "${HOME}/.ssh/pan-byol-poc" -p 2222 admin@127.0.0.1
+```
+Inside the PAN-OS CLI:
+```text
+configure
+set mgt-config users admin password
+commit
+exit
+```
+
+Then generate a dedicated XML-API key (see Palo Alto Networks [Generate API Key](https://docs.paloaltonetworks.com/ngfw/api/api-authentication-and-security/generate-api-key); for real clusters, create a dedicated least-privilege XML-API admin role per [deploy/panos/scm-dag-policy-example.md](deploy/panos/scm-dag-policy-example.md)):
+```bash
+# Prompt without echoing so the password is not saved in shell history
+read -r -s -p "PAN-OS admin password: " PAN_ADMIN_PASS; echo
+curl -sk -X POST "https://127.0.0.1:8443/api/" \
+  --data-urlencode "type=keygen" \
+  --data-urlencode "user=admin" \
+  --data-urlencode "password=${PAN_ADMIN_PASS}"
+unset PAN_ADMIN_PASS
+```
+Copy the `<key>...</key>` value from the XML response into a `0600` local file outside the repo (or `export PAN_API_KEY=...`).
+
+### 3. Test the Controller Against Real PAN-OS 11.1
+
+Build the local binaries (`make build`) and run `pan-dag-controller` in standalone simulator mode (`--peer-b-url` omitted) over the HTTPS IAP tunnel (`-k` / `--tls-insecure` is allowed in `--mode=sim` only for the default self-signed firewall cert):
+```bash
+# Terminal 3: Start controller against pan-byol-01 via the IAP HTTPS tunnel
+make build
+PAN_API_KEY="<paste-generated-key>" ./bin/controller \
+  --mode=sim \
+  --cluster=gke-byol-lab \
+  --peer-a-name=pan-byol-01 \
+  --peer-a-url=https://127.0.0.1:8443 \
+  --tls-insecure \
+  --listen-addr=127.0.0.1:18080 \
+  --admin-listen-addr=127.0.0.1:19090
+```
+
+In **Terminal 4**, inject a test Pod, verify `wait-for-fw`, check metrics, and confirm the XML-API call on the firewall:
+```bash
+# Register a test Pod IP in namespace app1
+curl -s -X POST http://127.0.0.1:18080/_sim/pods \
+  -d '{"uid":"1","name":"app1-0","namespace":"app1","podIP":"10.196.0.42","phase":"Running"}'
+
+# Verify the init-container readiness gate returns READY
+./bin/wait-for-fw \
+  --controller-url=http://127.0.0.1:18080 \
+  --pod-ip=10.196.0.42 \
+  --namespace=app1
+
+# Inspect Prometheus metrics (expect pan_dag_register_total >= 1, pan_dag_api_errors_total == 0)
+curl -s http://127.0.0.1:19090/metrics | grep -E '^pan_dag_(register|unregister|api_errors|desired_pods)'
+
+# Unregister when done testing
+curl -s -X DELETE "http://127.0.0.1:18080/_sim/pods?namespace=app1&name=app1-0"
+```
+
+On the **PAN-OS CLI** (via SSH), verify the registered IP-to-tag mapping directly:
+```text
+show high-availability state
+show object registered-ip all
+show object dynamic-address-group all
+```
+
+> **Using `--mode=k8s` with a real GKE cluster:** `--tls-insecure` is intentionally rejected in `--mode=k8s`. To connect an in-cluster controller to `pan-byol-01`, replace the firewall's self-signed management certificate with one signed by your lab CA (including `IP:10.200.0.5` in the SAN) and mount that CA bundle via `--tls-ca-file`, with VPC connectivity allowing `TCP/443` from `pan-dag-system` Pods to `10.200.0.5`.
+
+### 4. Tear Down
+
+Destroy the VM and networking resources when finished so compute/NAT charges stop immediately (add `DELETE_PROJECT=true` to also delete the dedicated project):
+```bash
+GCP_ACCOUNT="<your-account>@example.com" \
+  ./deploy/terraform/gcp-byol-vmseries/scripts/destroy.sh
+```
