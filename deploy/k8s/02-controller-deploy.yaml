@@ -1,0 +1,263 @@
+# Copyright 2026 Michal Ajduk
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pan-dag-controller
+  namespace: pan-dag-system
+  labels:
+    app: pan-dag-controller
+spec:
+  # Multi-replica HA coordinated by Kubernetes Lease leader election.
+  # Only the elected & initially-reconciled leader passes /readyz (1/2 READY is expected),
+  # so the pan-dag-controller Service automatically routes /v1/ready strictly to the leader.
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app: pan-dag-controller
+  template:
+    metadata:
+      labels:
+        app: pan-dag-controller
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9090"
+        prometheus.io/path: "/metrics"
+    spec:
+      serviceAccountName: pan-dag-controller
+      priorityClassName: pan-dag-controller-critical
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: pan-dag-controller
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app: pan-dag-controller
+                topologyKey: kubernetes.io/hostname
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: controller
+          image: REGION-docker.pkg.dev/REPLACE_PROJECT/platform/pan-dag-controller:poc
+          args:
+            - "--mode=k8s"
+            - "--cluster=gke-prod-app-01"
+            - "--namespace-label-selector=pan-dag-egress=enabled"
+            - "--peer-a-name=pan-fw-01a"
+            - "--peer-a-url=https://10.0.255.5"
+            - "--peer-b-name=pan-fw-01b"
+            - "--peer-b-url=https://10.0.255.6"
+            # File-mounted key is hot-reloaded on Secret rotation (or use --peer-{a,b}-api-key-file).
+            - "--api-key-file=/etc/panos-secret/api-key"
+            # Switch to retouch-active if your PAN-OS 11.1 build rejects direct passive writes.
+            - "--ha-heal-mode=push-passive"
+            - "--ha-audit-interval=30s"
+            - "--ha-audit-min-interval=2s"
+            - "--reconcile-interval=5m"
+            - "--tag-ttl-seconds=3600"
+            - "--debounce=25ms"
+            - "--leader-elect=true"
+            - "--leader-elect-namespace=pan-dag-system"
+            - "--leader-elect-lease-name=pan-dag-controller-leader"
+            - "--listen-addr=:8080"
+            - "--admin-listen-addr=:9090"
+            - "--ready-check-source-ip=true"
+            - "--enable-debug-state=false"
+            # Optional: enable Kubernetes TokenReview auth (requires TokenReview ClusterRole in 00-namespace-rbac.yaml):
+            # - "--ready-auth-mode=tokenreview"
+            # - "--ready-token-audience=pan-dag-controller"
+            # Optional: enable TLS with automatic cert hot-reload on --listen-addr:
+            # - "--tls-cert-file=/etc/controller-tls/tls.crt"
+            # - "--tls-key-file=/etc/controller-tls/tls.key"
+            # Mount the PAN-OS mgmt CA bundle in production (--tls-insecure is forbidden in k8s mode).
+            # - "--tls-ca-file=/etc/panos-ca/ca.crt"
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          ports:
+            - name: ready
+              containerPort: 8080
+              protocol: TCP
+            - name: admin
+              containerPort: 9090
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: admin
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: admin
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 250m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: panos-api-key
+              mountPath: /etc/panos-secret
+              readOnly: true
+      volumes:
+        - name: panos-api-key
+          secret:
+            secretName: panos-xml-api-key
+            defaultMode: 0440
+---
+# Workload-facing Service: exposes ONLY /v1/ready on TCP/8080, routed strictly to the ready leader.
+apiVersion: v1
+kind: Service
+metadata:
+  name: pan-dag-controller
+  namespace: pan-dag-system
+  labels:
+    app: pan-dag-controller
+spec:
+  selector:
+    app: pan-dag-controller
+  ports:
+    - name: ready
+      port: 8080
+      targetPort: ready
+---
+# Internal operations Service: exposes /metrics (and probes) on TCP/9090 for monitoring scrapers.
+apiVersion: v1
+kind: Service
+metadata:
+  name: pan-dag-controller-metrics
+  namespace: pan-dag-system
+  labels:
+    app: pan-dag-controller
+spec:
+  selector:
+    app: pan-dag-controller
+  ports:
+    - name: admin
+      port: 9090
+      targetPort: admin
+---
+# Protect leader availability during voluntary drains/upgrades.
+# Note: with single-leader /readyz (1/2 READY), maxUnavailable: 1 allows draining a standby
+# node while keeping the leader protected; for automated GKE node upgrades ensure upgrade surge
+# or temporarily set minAvailable: 0 if drain stalls on the leader pod.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: pan-dag-controller
+  namespace: pan-dag-system
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: pan-dag-controller
+---
+# Allow workload init-containers (wait-for-fw) in opted-in namespaces to reach TCP/8080 only.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-ready-gate-ingress
+  namespace: pan-dag-system
+spec:
+  podSelector:
+    matchLabels:
+      app: pan-dag-controller
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              pan-dag-egress: "enabled"
+      ports:
+        - protocol: TCP
+          port: 8080
+---
+# Restrict internal /metrics port (TCP/9090) strictly to system and monitoring namespaces.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-admin-metrics-ingress
+  namespace: pan-dag-system
+spec:
+  podSelector:
+    matchLabels:
+      app: pan-dag-controller
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: pan-dag-system
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: gmp-system
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - protocol: TCP
+          port: 9090
+---
+# Restrict controller egress strictly to DNS, Kubernetes API server, and PAN-OS mgmt (TCP/443).
+# In production, further narrow TCP/443 with ipBlock CIDRs for your exact GKE control-plane and PAN-OS mgmt IPs.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: restrict-controller-egress
+  namespace: pan-dag-system
+spec:
+  podSelector:
+    matchLabels:
+      app: pan-dag-controller
+  policyTypes: ["Egress"]
+  egress:
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - ports:
+        - protocol: TCP
+          port: 443

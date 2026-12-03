@@ -1,0 +1,111 @@
+# Copyright 2026 Michal Ajduk
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: pan-dag-system
+  labels:
+    app.kubernetes.io/part-of: pan-k8s-dag-poc
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: pan-dag-controller-critical
+value: 1000000
+globalDefault: false
+preemptionPolicy: PreemptLowerPriority
+description: "Protects pan-dag-controller from eviction under node resource pressure."
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: pan-dag-controller
+  namespace: pan-dag-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: pan-dag-controller-reader
+rules:
+  # Strict least privilege: read-only Pod and Namespace watch only (zero secret/configmap/write access).
+  - apiGroups: [""]
+    resources: ["pods", "namespaces"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: pan-dag-controller-reader
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: pan-dag-controller-reader
+subjects:
+  - kind: ServiceAccount
+    name: pan-dag-controller
+    namespace: pan-dag-system
+---
+# Namespace-scoped Lease access strictly for multi-replica leader election.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: pan-dag-controller-leader-election
+  namespace: pan-dag-system
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["create"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    resourceNames: ["pan-dag-controller-leader"]
+    verbs: ["get", "update", "patch", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: pan-dag-controller-leader-election
+  namespace: pan-dag-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: pan-dag-controller-leader-election
+subjects:
+  - kind: ServiceAccount
+    name: pan-dag-controller
+    namespace: pan-dag-system
+# Optional: uncomment when enabling --ready-auth-mode=tokenreview on the controller.
+# ---
+# apiVersion: rbac.authorization.k8s.io/v1
+# kind: ClusterRole
+# metadata:
+#   name: pan-dag-controller-tokenreview
+# rules:
+#   - apiGroups: ["authentication.k8s.io"]
+#     resources: ["tokenreviews"]
+#     verbs: ["create"]
+# ---
+# apiVersion: rbac.authorization.k8s.io/v1
+# kind: ClusterRoleBinding
+# metadata:
+#   name: pan-dag-controller-tokenreview
+# roleRef:
+#   apiGroup: rbac.authorization.k8s.io
+#   kind: ClusterRole
+#   name: pan-dag-controller-tokenreview
+# subjects:
+#   - kind: ServiceAccount
+#     name: pan-dag-controller
+#     namespace: pan-dag-system

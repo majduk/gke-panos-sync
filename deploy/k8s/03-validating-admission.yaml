@@ -1,0 +1,81 @@
+# Copyright 2026 Michal Ajduk
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Native Kubernetes 1.30+ ValidatingAdmissionPolicy (GA on GKE 1.30+).
+# Defense-in-depth: prevents workload namespaces from launching hostNetwork/hostPID/hostIPC Pods
+# (whose PodIP equals the GKE Node IP or share host namespaces). The controller also excludes hostNetwork Pods in code.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: deny-hostnetwork-in-dag-namespaces
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  validations:
+    - expression: "!has(object.spec.hostNetwork) || object.spec.hostNetwork == false"
+      message: "hostNetwork=true is forbidden in PAN-OS DAG-tagged workload namespaces."
+    - expression: "!has(object.spec.hostPID) || object.spec.hostPID == false"
+      message: "hostPID=true is forbidden in PAN-OS DAG-tagged workload namespaces."
+    - expression: "!has(object.spec.hostIPC) || object.spec.hostIPC == false"
+      message: "hostIPC=true is forbidden in PAN-OS DAG-tagged workload namespaces."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: deny-hostnetwork-in-dag-namespaces-binding
+spec:
+  policyName: deny-hostnetwork-in-dag-namespaces
+  validationActions: ["Deny"]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        pan-dag-egress: "enabled"
+---
+# Guard the pan-dag-egress namespace opt-in label against unauthorized mutation.
+# Bound in Audit+Warn mode by default so initial bootstrap does not lock out cluster operators;
+# in production, add your platform-admin group / GitOps ServiceAccount to the allow condition
+# and change validationActions to ["Deny"].
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: protect-pan-dag-namespace-label
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["namespaces"]
+  variables:
+    - name: newLabel
+      expression: "has(object.metadata.labels) && 'pan-dag-egress' in object.metadata.labels ? object.metadata.labels['pan-dag-egress'] : ''"
+    - name: oldLabel
+      expression: "oldObject != null && has(oldObject.metadata.labels) && 'pan-dag-egress' in oldObject.metadata.labels ? oldObject.metadata.labels['pan-dag-egress'] : ''"
+  validations:
+    - expression: "'system:masters' in request.userInfo.groups || variables.newLabel == variables.oldLabel"
+      message: "Only platform administrators may add, modify, or remove the 'pan-dag-egress' namespace label."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: protect-pan-dag-namespace-label-binding
+spec:
+  policyName: protect-pan-dag-namespace-label
+  validationActions: ["Audit", "Warn"]
