@@ -135,10 +135,10 @@ kubectl -n pan-dag-system logs -l app=pan-dag-controller --tail=50
 Label each workload namespace you want the controller to watch and register into PAN-OS DAGs (matching `--namespace-label-selector`, and also enabling `NetworkPolicy` access to `/v1/ready` on `:8080`). Changes are picked up dynamically without restarting the controller:
 ```bash
 # Opt in namespaces (Pods are registered as k8s.cl_<cluster>.ns_<namespace>)
-kubectl label namespace billing erp payments pan-dag-egress=enabled --overwrite
+kubectl label namespace app1 app2 app3 pan-dag-egress=enabled --overwrite
 
 # Opt out a namespace (dynamically unregisters its Pods from PAN-OS)
-kubectl label namespace billing pan-dag-egress-
+kubectl label namespace app1 pan-dag-egress-
 ```
 
 ---
@@ -355,6 +355,95 @@ spec:
 - `GET :9090/healthz` — process liveness probe (`200 ok`).
 - `GET :9090/readyz` — readiness probe (`200 ready` only when holding the leader `Lease` and `pan_dag_initial_synced == 1`; `503` otherwise).
 - `GET :9090/v1/state` — disabled by default (`404`). Pass `--enable-debug-state=true` only for troubleshooting and inspect via `kubectl -n pan-dag-system port-forward svc/pan-dag-controller-metrics 9090:9090`.
+
+---
+
+## XML-API calls
+
+All controller-to-firewall calls are `POST /api/` requests encoded as `application/x-www-form-urlencoded` with the API key sent exclusively in the `X-PAN-KEY` header (never in URL query parameters), implemented in [internal/panos/xmlapi.go](internal/panos/xmlapi.go).
+
+Unregistrations and registrations are sent in **separate** batched requests (default max `500` entries per batch), always sending unregistrations first. On the wire, `cmd` is compact single-line URL-encoded XML (pretty-printed below for readability).
+
+### 1. Register Pod IP → Tag (`type=user-id`)
+
+```http
+POST /api/ HTTP/1.1
+Host: 10.0.255.5
+Content-Type: application/x-www-form-urlencoded
+X-PAN-KEY: <PAN_OS_API_KEY>
+
+type=user-id&cmd=<URL-encoded XML below>
+```
+
+Decoded `cmd` payload (`persistent="0"` avoids writing ephemeral Pod churn to disk; default `timeout="3600"` from `--tag-ttl-seconds`):
+
+```xml
+<uid-message>
+  <version>2.0</version>
+  <type>update</type>
+  <payload>
+    <register>
+      <entry ip="10.196.1.17" persistent="0">
+        <tag>
+          <member timeout="3600">k8s.cl_gke-prod-app-01.ns_app1</member>
+        </tag>
+      </entry>
+      <entry ip="10.196.1.19" persistent="0">
+        <tag>
+          <member timeout="3600">k8s.cl_gke-prod-app-01.ns_app2</member>
+        </tag>
+      </entry>
+    </register>
+  </payload>
+</uid-message>
+```
+
+Equivalent `curl`:
+
+```bash
+curl --cacert panos-ca.pem -X POST "https://10.0.255.5/api/" \
+  -H "X-PAN-KEY: ${PAN_API_KEY}" \
+  --data-urlencode "type=user-id" \
+  --data-urlencode 'cmd=<uid-message><version>2.0</version><type>update</type><payload><register><entry ip="10.196.1.17" persistent="0"><tag><member timeout="3600">k8s.cl_gke-prod-app-01.ns_app1</member></tag></entry></register></payload></uid-message>'
+```
+
+### 2. Unregister Pod IP → Tag (`type=user-id`)
+
+Same endpoint and headers (`type=user-id`), without `persistent` or `timeout` attributes:
+
+```xml
+<uid-message>
+  <version>2.0</version>
+  <type>update</type>
+  <payload>
+    <unregister>
+      <entry ip="10.196.1.17">
+        <tag>
+          <member>k8s.cl_gke-prod-app-01.ns_app1</member>
+        </tag>
+      </entry>
+    </unregister>
+  </payload>
+</uid-message>
+```
+
+### 3. Read Current Registered IPs (`type=op` — full reconcile & HA drift audit)
+
+Same endpoint and headers:
+
+```text
+type=op
+cmd=<show><object><registered-ip><all></all></registered-ip></object></show>
+```
+
+### 4. Check HA Role (`type=op` — sent to both peers)
+
+Same endpoint and headers:
+
+```text
+type=op
+cmd=<show><high-availability><state></state></high-availability></show>
+```
 
 ---
 
