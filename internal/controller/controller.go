@@ -74,7 +74,8 @@ type Config struct {
 	RequireSourceIPMatch   bool            // When true, /v1/ready requires caller RemoteAddr == query ip
 	TokenReviewer          TokenReviewFunc // Optional K8s TokenReview validator for /v1/ready
 	EnableDebugState       bool            // Exposes /v1/state on admin handler when true (default false)
-	EnableSimEndpoints     bool            // Exposes /_sim/* for local non-K8s demo mode
+	EnableSimEndpoints     bool             // Exposes /_sim/* for local non-K8s demo mode
+	Now                    func() time.Time // Optional clock override (defaults to time.Now; used by tests)
 	Logger                 *slog.Logger
 }
 
@@ -124,10 +125,12 @@ type Controller struct {
 	auditRunning   atomic.Bool
 	lastAuditNano  atomic.Int64
 
-	syncMu      sync.Mutex // serializes PAN-OS writes/reconciles/audits for ordering safety
-	flushCh     chan struct{}
-	auditCh     chan struct{}
-	reconcileCh chan struct{}
+	syncMu           sync.Mutex                      // serializes PAN-OS writes/reconciles/audits for ordering safety
+	lastRegisteredAt map[string]map[string]time.Time // ip -> tag -> last Active registration time (guarded by syncMu)
+	now              func() time.Time
+	flushCh          chan struct{}
+	auditCh          chan struct{}
+	reconcileCh      chan struct{}
 }
 
 // New constructs a validated Controller.
@@ -170,18 +173,25 @@ func New(cfg Config) (*Controller, error) {
 		logger = slog.Default()
 	}
 
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+
 	c := &Controller{
-		cfg:          cfg,
-		log:          logger,
-		metrics:      metrics.New(),
-		pods:         make(map[string]tagger.PodSnapshot),
-		watchedNS:    make(map[string]struct{}),
-		desiredByIP:  make(map[string]map[string]struct{}),
-		ackedActive:  make(map[string]map[string]struct{}),
-		ackedPassive: make(map[string]map[string]struct{}),
-		flushCh:      make(chan struct{}, 1),
-		auditCh:      make(chan struct{}, 1),
-		reconcileCh:  make(chan struct{}, 1),
+		cfg:              cfg,
+		log:              logger,
+		metrics:          metrics.New(),
+		pods:             make(map[string]tagger.PodSnapshot),
+		watchedNS:        make(map[string]struct{}),
+		desiredByIP:      make(map[string]map[string]struct{}),
+		ackedActive:      make(map[string]map[string]struct{}),
+		ackedPassive:     make(map[string]map[string]struct{}),
+		lastRegisteredAt: make(map[string]map[string]time.Time),
+		now:              nowFn,
+		flushCh:          make(chan struct{}, 1),
+		auditCh:          make(chan struct{}, 1),
+		reconcileCh:      make(chan struct{}, 1),
 	}
 	c.isLeader.Store(true)
 	c.metrics.IsLeader.Store(1)
@@ -552,6 +562,7 @@ func (c *Controller) FlushDelta(ctx context.Context) error {
 		}
 
 		start := time.Now()
+		regTS := c.now()
 		if reuseCount > 0 {
 			c.metrics.IPReuseEvictions.Add(int64(reuseCount))
 			c.log.Info("recycled pod IP detected; unregistering stale namespace tag before registering new tag",
@@ -563,6 +574,7 @@ func (c *Controller) FlushDelta(ctx context.Context) error {
 			unregTotal += len(appliedUnreg)
 			c.metrics.RegisterOps.Add(int64(len(appliedReg)))
 			c.metrics.UnregisterOps.Add(int64(len(appliedUnreg)))
+			c.recordRegistrationsLocked(appliedReg, appliedUnreg, regTS)
 
 			c.mu.Lock()
 			applyDiffToMap(c.ackedActive, appliedReg, appliedUnreg)
@@ -611,6 +623,9 @@ func (c *Controller) FlushDelta(ctx context.Context) error {
 
 // ReconcileFull queries the live registered-ip table on the Active peer, reconciles all
 // managed tags against Kubernetes desired state, and refreshes expiring TTLs (< TTL/2).
+// When the PAN-OS XML API omits the per-member timeout attribute (remTTL == 0, observed on
+// PAN-OS 11.1), elapsed age is tracked locally via lastRegisteredAt; entries with no local
+// timestamp (e.g., after controller restart or leader failover) are refreshed once.
 func (c *Controller) ReconcileFull(ctx context.Context) error {
 	c.syncMu.Lock()
 	defer c.syncMu.Unlock()
@@ -626,9 +641,11 @@ func (c *Controller) ReconcileFull(ctx context.Context) error {
 		return fmt.Errorf("list registered-ip on %s: %w", active.Name(), err)
 	}
 
+	now := c.now()
 	liveManaged := make(map[string]map[string]struct{})
 	var ttlRefreshes []panos.TagMapping
 	refreshThreshold := c.cfg.TagTTLSeconds / 2
+	refreshWindow := time.Duration(c.cfg.TagTTLSeconds) * time.Second / 2
 
 	for ip, tags := range liveRaw {
 		for tag, remTTL := range tags {
@@ -642,21 +659,35 @@ func (c *Controller) ReconcileFull(ctx context.Context) error {
 				liveManaged[ip] = set
 			}
 			set[tag] = struct{}{}
-			if remTTL > 0 && remTTL < refreshThreshold {
-				if wantSet := desired[ip]; wantSet != nil {
-					if _, stillWanted := wantSet[tag]; stillWanted {
-						ttlRefreshes = append(ttlRefreshes, panos.TagMapping{IP: ip, Tag: tag})
-					}
-				}
+
+			wantSet := desired[ip]
+			if wantSet == nil {
+				continue
+			}
+			if _, stillWanted := wantSet[tag]; !stillWanted {
+				continue
+			}
+			needsRefresh := false
+			if remTTL > 0 {
+				needsRefresh = remTTL < refreshThreshold
+			} else if c.cfg.TagTTLSeconds > 0 {
+				// PAN-OS XML API omits the timeout attribute on <member>; fall back to local clock.
+				lastAt, known := c.lastRegisteredTimeLocked(ip, tag)
+				needsRefresh = !known || now.Sub(lastAt) >= refreshWindow
+			}
+			if needsRefresh {
+				ttlRefreshes = append(ttlRefreshes, panos.TagMapping{IP: ip, Tag: tag})
 			}
 		}
 	}
+	sortMappings(ttlRefreshes)
 
 	registers, unregisters, reuseCount := diffTagMaps(desired, liveManaged)
 	registers = append(registers, ttlRefreshes...)
 
 	if len(registers) > 0 || len(unregisters) > 0 {
 		start := time.Now()
+		regTS := c.now()
 		if reuseCount > 0 {
 			c.metrics.IPReuseEvictions.Add(int64(reuseCount))
 		}
@@ -664,9 +695,11 @@ func (c *Controller) ReconcileFull(ctx context.Context) error {
 			c.metrics.RegisterOps.Add(int64(len(appliedReg)))
 			c.metrics.UnregisterOps.Add(int64(len(appliedUnreg)))
 			applyDiffToMap(liveManaged, appliedReg, appliedUnreg)
+			c.recordRegistrationsLocked(appliedReg, appliedUnreg, regTS)
 		})
 		if err != nil {
 			c.metrics.APIErrors.Add(1)
+			c.pruneRegistrationsLocked(liveManaged)
 			c.mu.Lock()
 			c.ackedActive = liveManaged
 			c.mu.Unlock()
@@ -681,6 +714,7 @@ func (c *Controller) ReconcileFull(ctx context.Context) error {
 		)
 	}
 
+	c.pruneRegistrationsLocked(liveManaged)
 	c.mu.Lock()
 	c.ackedActive = liveManaged
 	c.mu.Unlock()
@@ -864,6 +898,7 @@ func (c *Controller) AuditHASync(ctx context.Context) (HAAuditReport, error) {
 		)
 
 	case HealRetouchActive:
+		regTS := c.now()
 		if err := active.ApplyTagDiff(ctx, missing, stale, c.cfg.TagTTLSeconds); err != nil {
 			c.metrics.APIErrors.Add(1)
 			c.metrics.HADriftRemaining.Store(int64(driftTotal))
@@ -871,6 +906,7 @@ func (c *Controller) AuditHASync(ctx context.Context) (HAAuditReport, error) {
 			c.storeAudit(activeManaged, passiveManaged, &report)
 			return report, err
 		}
+		c.recordRegistrationsLocked(missing, stale, regTS)
 		report.Healed = true
 		c.metrics.HADriftHealed.Add(int64(driftTotal))
 		c.metrics.HADriftRemaining.Store(int64(driftTotal)) // confirmed on next audit tick
@@ -1253,6 +1289,52 @@ func sortMappings(m []panos.TagMapping) {
 		}
 		return m[i].Tag < m[j].Tag
 	})
+}
+
+func (c *Controller) lastRegisteredTimeLocked(ip, tag string) (time.Time, bool) {
+	tags := c.lastRegisteredAt[ip]
+	if tags == nil {
+		return time.Time{}, false
+	}
+	ts, ok := tags[tag]
+	return ts, ok
+}
+
+func (c *Controller) recordRegistrationsLocked(registers, unregisters []panos.TagMapping, ts time.Time) {
+	for _, m := range unregisters {
+		if tags := c.lastRegisteredAt[m.IP]; tags != nil {
+			delete(tags, m.Tag)
+			if len(tags) == 0 {
+				delete(c.lastRegisteredAt, m.IP)
+			}
+		}
+	}
+	for _, m := range registers {
+		tags := c.lastRegisteredAt[m.IP]
+		if tags == nil {
+			tags = make(map[string]time.Time)
+			c.lastRegisteredAt[m.IP] = tags
+		}
+		tags[m.Tag] = ts
+	}
+}
+
+func (c *Controller) pruneRegistrationsLocked(liveManaged map[string]map[string]struct{}) {
+	for ip, tags := range c.lastRegisteredAt {
+		liveTags := liveManaged[ip]
+		if liveTags == nil {
+			delete(c.lastRegisteredAt, ip)
+			continue
+		}
+		for tag := range tags {
+			if _, ok := liveTags[tag]; !ok {
+				delete(tags, tag)
+			}
+		}
+		if len(tags) == 0 {
+			delete(c.lastRegisteredAt, ip)
+		}
+	}
 }
 
 func applyDiffToMap(target map[string]map[string]struct{}, registers, unregisters []panos.TagMapping) {

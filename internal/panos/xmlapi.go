@@ -438,7 +438,8 @@ func (c *Client) postUserID(ctx context.Context, uidXML []byte) error {
 }
 
 // ListRegisteredIPs executes `show object registered-ip all` and returns
-// map[ip]map[tag]timeoutSeconds.
+// map[ip]map[tag]timeoutSeconds. timeoutSeconds is 0 when PAN-OS omits the
+// timeout attribute on <member> (e.g., PAN-OS 11.1 XML API).
 func (c *Client) ListRegisteredIPs(ctx context.Context) (map[string]map[string]int, error) {
 	form := url.Values{}
 	form.Set("type", "op")

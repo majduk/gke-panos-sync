@@ -24,6 +24,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"math/big"
@@ -32,6 +33,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -715,5 +718,227 @@ func writeSelfSignedCert(t *testing.T, certFile, keyFile string, serial int64) {
 	}
 	if err := os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
 		t.Fatalf("write key: %v", err)
+	}
+}
+
+func TestProactiveTTLRefreshWhenPANOSOmitsTimeout(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		registeredIPs  = map[string]string{"10.196.0.10": "k8s.cl_prod.ns_billing", "10.192.17.99": "manual.ops.jumphost"}
+		registerCmds   []string
+		unregisterCmds []string
+	)
+
+	// Mimic real PAN-OS 11.1 XML API: show object registered-ip all omits timeout="..." on <member>.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		reqType := r.FormValue("type")
+		cmd := r.FormValue("cmd")
+		w.Header().Set("Content-Type", "application/xml")
+
+		mu.Lock()
+		defer mu.Unlock()
+		switch reqType {
+		case "op":
+			if strings.Contains(cmd, "<registered-ip>") {
+				var b strings.Builder
+				b.WriteString(`<response status="success"><result>`)
+				for ip, tag := range registeredIPs {
+					fmt.Fprintf(&b, `<entry ip="%s" from_agent="0" persistent="0" from_cloud="0"><tag><member>%s</member></tag></entry>`, ip, tag)
+				}
+				fmt.Fprintf(&b, `<count>%d</count></result></response>`, len(registeredIPs))
+				_, _ = w.Write([]byte(b.String()))
+				return
+			}
+			_, _ = w.Write([]byte(`<response status="success"><result><enabled>no</enabled></result></response>`))
+		case "user-id":
+			if strings.Contains(cmd, "<register>") {
+				registerCmds = append(registerCmds, cmd)
+				if strings.Contains(cmd, `ip="10.196.0.10"`) {
+					registeredIPs["10.196.0.10"] = "k8s.cl_prod.ns_billing"
+				}
+				if strings.Contains(cmd, `ip="10.196.0.11"`) {
+					registeredIPs["10.196.0.11"] = "k8s.cl_prod.ns_billing"
+				}
+			}
+			if strings.Contains(cmd, "<unregister>") {
+				unregisterCmds = append(unregisterCmds, cmd)
+				if strings.Contains(cmd, `ip="10.196.0.10"`) {
+					delete(registeredIPs, "10.196.0.10")
+				}
+			}
+			_, _ = w.Write([]byte(`<response status="success"><result><uid-response><version>2.0</version><payload><register/></payload></uid-response></result></response>`))
+		default:
+			http.Error(w, "unexpected request", http.StatusBadRequest)
+		}
+	}))
+	defer srv.Close()
+
+	var (
+		clockMu sync.Mutex
+		now     = time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	tg, err := tagger.New(tagger.Config{ClusterName: "prod"})
+	if err != nil {
+		t.Fatalf("tagger.New: %v", err)
+	}
+	client, err := panos.NewClient(panos.PeerConfig{Name: "fw-1", Endpoint: srv.URL, APIKey: "k"})
+	if err != nil {
+		t.Fatalf("panos.NewClient: %v", err)
+	}
+	ctrl, err := controller.New(controller.Config{
+		Tagger:        tg,
+		Peers:         []*panos.Client{client},
+		TagTTLSeconds: 600, // refresh window = 5m
+		Now:           nowFn,
+		Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("controller.New: %v", err)
+	}
+
+	ctx := context.Background()
+	ctrl.OnPodUpsert(tagger.PodSnapshot{UID: "1", Name: "b0", Namespace: "billing", PodIP: "10.196.0.10", Phase: "Running"})
+
+	// 1. First reconcile after restart: firewall already has 10.196.0.10 with no timeout attribute
+	//    and controller has no local timestamp, so it must proactively refresh once (without touching unmanaged tag).
+	if err := ctrl.ReconcileFull(ctx); err != nil {
+		t.Fatalf("ReconcileFull #1: %v", err)
+	}
+	mu.Lock()
+	if len(registerCmds) != 1 || !strings.Contains(registerCmds[0], `ip="10.196.0.10"`) || !strings.Contains(registerCmds[0], `timeout="600"`) {
+		mu.Unlock()
+		t.Fatalf("expected 1 post-restart refresh for 10.196.0.10 with timeout=600, got %v", registerCmds)
+	}
+	if strings.Contains(registerCmds[0], "manual.ops.jumphost") || len(unregisterCmds) != 0 {
+		mu.Unlock()
+		t.Fatalf("unmanaged tag must not be touched; reg=%v unreg=%v", registerCmds, unregisterCmds)
+	}
+	mu.Unlock()
+
+	// 2. Just before TTL/2 (4m59s): must NOT refresh again.
+	advance(4*time.Minute + 59*time.Second)
+	if err := ctrl.ReconcileFull(ctx); err != nil {
+		t.Fatalf("ReconcileFull #2: %v", err)
+	}
+	mu.Lock()
+	if len(registerCmds) != 1 {
+		mu.Unlock()
+		t.Fatalf("expected no refresh at 4m59s (< TTL/2), got %d calls", len(registerCmds))
+	}
+	mu.Unlock()
+
+	// 3. At TTL/2 (5m00s): must proactively refresh 10.196.0.10.
+	advance(1 * time.Second)
+	if err := ctrl.ReconcileFull(ctx); err != nil {
+		t.Fatalf("ReconcileFull #3: %v", err)
+	}
+	mu.Lock()
+	if len(registerCmds) != 2 || !strings.Contains(registerCmds[1], `ip="10.196.0.10"`) {
+		mu.Unlock()
+		t.Fatalf("expected refresh at 5m00s (== TTL/2), got %v", registerCmds)
+	}
+	mu.Unlock()
+
+	// 4. Register a second pod via FlushDelta at t=+7m00s (2m after b0 refresh).
+	//    At t=+10m00s (b0 age=5m, b1 age=3m), ReconcileFull must refresh ONLY b0, not b1.
+	advance(2 * time.Minute)
+	ctrl.OnPodUpsert(tagger.PodSnapshot{UID: "2", Name: "b1", Namespace: "billing", PodIP: "10.196.0.11", Phase: "Running"})
+	if err := ctrl.FlushDelta(ctx); err != nil {
+		t.Fatalf("FlushDelta b1: %v", err)
+	}
+	advance(3 * time.Minute)
+	if err := ctrl.ReconcileFull(ctx); err != nil {
+		t.Fatalf("ReconcileFull #4: %v", err)
+	}
+	mu.Lock()
+	if len(registerCmds) != 4 {
+		mu.Unlock()
+		t.Fatalf("expected 4 total register calls (init, b0@5m, b1 delta, b0@10m), got %d: %v", len(registerCmds), registerCmds)
+	}
+	last := registerCmds[3]
+	mu.Unlock()
+	if !strings.Contains(last, `ip="10.196.0.10"`) || strings.Contains(last, `ip="10.196.0.11"`) {
+		t.Fatalf("expected only b0 (10.196.0.10) refreshed at t=+10m, got %s", last)
+	}
+
+	// 5. Deleting b0 clears its local timestamp; if it reappears externally before FlushDelta,
+	//    ReconcileFull treats its age as unknown and refreshes it.
+	ctrl.OnPodDelete(tagger.PodSnapshot{Namespace: "billing", Name: "b0"})
+	if err := ctrl.FlushDelta(ctx); err != nil {
+		t.Fatalf("FlushDelta delete b0: %v", err)
+	}
+	mu.Lock()
+	registeredIPs["10.196.0.10"] = "k8s.cl_prod.ns_billing"
+	mu.Unlock()
+	ctrl.OnPodUpsert(tagger.PodSnapshot{UID: "3", Name: "b0", Namespace: "billing", PodIP: "10.196.0.10", Phase: "Running"})
+	if err := ctrl.ReconcileFull(ctx); err != nil {
+		t.Fatalf("ReconcileFull #5: %v", err)
+	}
+	mu.Lock()
+	gotCalls := len(registerCmds)
+	last = registerCmds[gotCalls-1]
+	mu.Unlock()
+	if gotCalls != 5 || !strings.Contains(last, `ip="10.196.0.10"`) {
+		t.Fatalf("expected unknown-age refresh after delete+reseed, got calls=%d last=%s", gotCalls, last)
+	}
+}
+
+func TestProactiveTTLRefreshRespectsReportedTimeout(t *testing.T) {
+	var (
+		reportedTTL   atomic.Int64
+		registerCount atomic.Int64
+	)
+	reportedTTL.Store(500) // > TTL/2 (300)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		w.Header().Set("Content-Type", "application/xml")
+		switch r.FormValue("type") {
+		case "op":
+			fmt.Fprintf(w, `<response status="success"><result><entry ip="10.196.0.10" persistent="0"><tag><member timeout="%d">k8s.cl_prod.ns_billing</member></tag></entry></result></response>`, reportedTTL.Load())
+		case "user-id":
+			registerCount.Add(1)
+			_, _ = w.Write([]byte(`<response status="success"><result><uid-response><version>2.0</version><payload><register/></payload></uid-response></result></response>`))
+		}
+	}))
+	defer srv.Close()
+
+	tg, _ := tagger.New(tagger.Config{ClusterName: "prod"})
+	client, _ := panos.NewClient(panos.PeerConfig{Name: "fw-1", Endpoint: srv.URL, APIKey: "k"})
+	ctrl, _ := controller.New(controller.Config{
+		Tagger:        tg,
+		Peers:         []*panos.Client{client},
+		TagTTLSeconds: 600,
+		Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	ctrl.OnPodUpsert(tagger.PodSnapshot{UID: "1", Name: "b0", Namespace: "billing", PodIP: "10.196.0.10", Phase: "Running"})
+
+	// When PAN-OS explicitly reports timeout=500 (> 300), do NOT refresh even with empty local timestamp.
+	if err := ctrl.ReconcileFull(context.Background()); err != nil {
+		t.Fatalf("ReconcileFull (ttl=500): %v", err)
+	}
+	if got := registerCount.Load(); got != 0 {
+		t.Fatalf("expected 0 refreshes when reported timeout=500 > 300, got %d", got)
+	}
+
+	// When PAN-OS explicitly reports timeout=100 (< 300), DO refresh.
+	reportedTTL.Store(100)
+	if err := ctrl.ReconcileFull(context.Background()); err != nil {
+		t.Fatalf("ReconcileFull (ttl=100): %v", err)
+	}
+	if got := registerCount.Load(); got != 1 {
+		t.Fatalf("expected 1 refresh when reported timeout=100 < 300, got %d", got)
 	}
 }
