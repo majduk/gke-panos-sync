@@ -31,7 +31,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/clientcmd"
 
-	"github.com/example/pan-k8s-dag-poc/internal/tagger"
+	"github.com/majduk/gke-panos-sync/internal/tagger"
 )
 
 // BuildK8sClientset creates a Kubernetes clientset from kubeconfig or in-cluster ServiceAccount config.

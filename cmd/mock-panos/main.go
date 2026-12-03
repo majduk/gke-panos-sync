@@ -24,7 +24,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/example/pan-k8s-dag-poc/internal/mockpanos"
+	"github.com/majduk/gke-panos-sync/internal/mockpanos"
 )
 
 func main() {

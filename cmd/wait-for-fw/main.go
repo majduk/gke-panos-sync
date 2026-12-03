@@ -22,7 +22,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/example/pan-k8s-dag-poc/internal/gate"
+	"github.com/majduk/gke-panos-sync/internal/gate"
 )
 
 // wait-for-fw is a lightweight Kubernetes init-container binary that blocks

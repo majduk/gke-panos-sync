@@ -32,9 +32,9 @@ import (
 	"k8s.io/client-go/tools/leaderelection"
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
 
-	"github.com/example/pan-k8s-dag-poc/internal/controller"
-	"github.com/example/pan-k8s-dag-poc/internal/panos"
-	"github.com/example/pan-k8s-dag-poc/internal/tagger"
+	"github.com/majduk/gke-panos-sync/internal/controller"
+	"github.com/majduk/gke-panos-sync/internal/panos"
+	"github.com/majduk/gke-panos-sync/internal/tagger"
 )
 
 func main() {

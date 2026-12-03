@@ -1,4 +1,4 @@
-# Custom Kubernetes PAN-OS XML-API DAG Controller
+# Custom Kubernetes PAN-OS XML-API Dynamic Address Group (DAG) Controller
 
 The goal of this tool is to integrate integrate Kubernetes with PaloAlto firewall in the environment is not equipped with Panorama. It provides means to publish Pod IPs to a firewall and attach them to relevant firewall rules dynamically without manual work overhead. 
 
@@ -8,7 +8,7 @@ Components in this repository:
 3. **Short-lived Pod / Job startup race mitigation (`wait-for-fw`)** — a lightweight static init-container gate that polls `/v1/ready` and blocks the main container until the Pod IP tag is ACKed on PAN-OS (returning `409 Conflict` if a recycled Pod IP still carries another namespace's stale tag).
 4. **Mock PAN-OS 11.1 HA simulator (`mock-panos`)** supporting both:
    - `--mode=pair`: single-process Active/Passive HA pair for zero-cluster local testing (`127.0.0.1:18441` / `18442`).
-   - `--mode=node`: distributed 2-VM HA peer with cross-VM HTTP HA2 replication (`/_ha/replicate`), coordinated failover (`/_sim/failover`), toggleable HA2 sync-drop fault (`/_sim/ha-sync-drop`), fail-closed DAG + FQDN checks (`/_sim/check-egress`), and GCP load balancer health checks (`/_ha/healthz` on `:8081` returning `200` Active / `503` Passive).
+   - `--mode=node`: distributed 2-VM HA peer with cross-VM HTTP HA2 replication (`/_ha/replicate`), coordinated failover (`/_sim/failover`), toggleable HA2 sync-drop fault (`/_sim/ha-sync-drop`), fail-closed Dynamic Address Group (DAG) + FQDN checks (`/_sim/check-egress`), and GCP load balancer health checks (`/_ha/healthz` on `:8081` returning `200` Active / `503` Passive).
 5. **End-to-end GCP Terraform stack** deploying a GKE Standard cluster (Dataplane V2), 2 Shielded zonal GCE VMs running `mock-panos --mode=node`, and an Active/Standby GCP Internal Passthrough NLB (`NEVER_PERSIST`).
 
 ---
@@ -82,7 +82,7 @@ Normal updates go to the **Active firewall only** — the Passive peer is only w
 **Prerequisites**
 - A VPC-native **GKE Standard** cluster (`1.30+` for `ValidatingAdmissionPolicy`, Dataplane V2 recommended) with `--disable-default-snat` enabled so raw Pod IPs reach PAN-OS.
 - `TCP/443` reachability from `pan-dag-system` Pods to your PAN-OS management interfaces (or internal Transit Interface Management Profiles).
-- PAN-OS / SCM Pro configured per [deploy/panos/scm-dag-policy-example.md](deploy/panos/scm-dag-policy-example.md) (dedicated least-privilege XML-API admin role, DAGs matching `k8s.cl_<cluster>.ns_<namespace>`, and static outbound NAT).
+- PAN-OS / SCM Pro configured per [deploy/panos/scm-dag-policy-example.md](deploy/panos/scm-dag-policy-example.md) (dedicated least-privilege XML-API admin role, Dynamic Address Groups (DAGs) matching `k8s.cl_<cluster>.ns_<namespace>`, and static outbound NAT).
 - `kubectl` configured for the target cluster (`gcloud container clusters get-credentials <cluster> --region <region> --project <project>`).
 
 **1. Build and push container images to Artifact Registry**

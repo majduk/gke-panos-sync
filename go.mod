@@ -1,4 +1,4 @@
-module github.com/example/pan-k8s-dag-poc
+module github.com/majduk/gke-panos-sync
 
 go 1.23.0
 

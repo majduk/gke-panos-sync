@@ -31,9 +31,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/example/pan-k8s-dag-poc/internal/metrics"
-	"github.com/example/pan-k8s-dag-poc/internal/panos"
-	"github.com/example/pan-k8s-dag-poc/internal/tagger"
+	"github.com/majduk/gke-panos-sync/internal/metrics"
+	"github.com/majduk/gke-panos-sync/internal/panos"
+	"github.com/majduk/gke-panos-sync/internal/tagger"
 )
 
 var (

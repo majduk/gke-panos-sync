@@ -36,11 +36,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/example/pan-k8s-dag-poc/internal/controller"
-	"github.com/example/pan-k8s-dag-poc/internal/gate"
-	"github.com/example/pan-k8s-dag-poc/internal/mockpanos"
-	"github.com/example/pan-k8s-dag-poc/internal/panos"
-	"github.com/example/pan-k8s-dag-poc/internal/tagger"
+	"github.com/majduk/gke-panos-sync/internal/controller"
+	"github.com/majduk/gke-panos-sync/internal/gate"
+	"github.com/majduk/gke-panos-sync/internal/mockpanos"
+	"github.com/majduk/gke-panos-sync/internal/panos"
+	"github.com/majduk/gke-panos-sync/internal/tagger"
 )
 
 func setupStack(t *testing.T, latency time.Duration, healMode controller.HAHealMode) (*mockpanos.HAPair, *controller.Controller) {

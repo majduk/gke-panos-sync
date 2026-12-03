@@ -19,8 +19,8 @@ import (
 	"net/http"
 	"testing"
 
-	"github.com/example/pan-k8s-dag-poc/internal/mockpanos"
-	"github.com/example/pan-k8s-dag-poc/internal/panos"
+	"github.com/majduk/gke-panos-sync/internal/mockpanos"
+	"github.com/majduk/gke-panos-sync/internal/panos"
 )
 
 func TestDistributedTwoNodeReplicationHealthAndFailover(t *testing.T) {
