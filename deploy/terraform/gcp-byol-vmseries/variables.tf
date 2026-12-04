@@ -79,3 +79,39 @@ variable "trusted_image_projects" {
   type        = list(string)
   default     = ["projects/paloaltonetworksgcp-public"]
 }
+
+variable "enable_gke_lab" {
+  description = "When true (requires enable_dataplane_nics = true), provisions a VPC-native GKE Standard cluster (Dataplane V2, --disable-default-snat) in the trust VPC and an Artifact Registry repo for live end-to-end controller, scale, and soak tests."
+  type        = bool
+  default     = false
+}
+
+variable "route_trust_egress_via_pan" {
+  description = "When true (requires enable_dataplane_nics = true), adds a priority-800 default route (0.0.0.0/0) in the trust VPC pointing to the PAN-OS trust interface (10.200.2.5). Keep false during initial GKE creation until PAN-OS interfaces, NAT, and security policies are committed."
+  type        = bool
+  default     = false
+}
+
+variable "cluster_name" {
+  description = "GKE Standard cluster name embedded into PAN-OS namespace DAG tags when enable_gke_lab is true."
+  type        = string
+  default     = "gke-byol-lab"
+}
+
+variable "gke_node_count" {
+  description = "Number of worker nodes in the zonal GKE node pool (6 nodes at 110 pods/node fits the 500-Pod performance test)."
+  type        = number
+  default     = 6
+}
+
+variable "gke_machine_type" {
+  description = "Machine type for GKE worker nodes."
+  type        = string
+  default     = "e2-standard-2"
+}
+
+variable "gke_max_pods_per_node" {
+  description = "Maximum Pods per GKE node."
+  type        = number
+  default     = 110
+}

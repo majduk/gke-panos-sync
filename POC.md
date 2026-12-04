@@ -199,7 +199,7 @@ kubectl -n billing logs job/billing-invoice-sync -c wait-for-pan-tag
 The standalone Terraform stack in [deploy/terraform/gcp-byol-vmseries/](deploy/terraform/gcp-byol-vmseries/) deploys a single private Palo Alto Networks **VM-Series BYOL** instance from the official public image project (`paloaltonetworksgcp-public`, `vmseries-flex-byol` license). Because it uses the BYOL image without a Marketplace PAYG bundle, there is **zero third-party software license charge** — only standard Compute Engine and Cloud NAT costs apply.
 
 - **Network & access:** Dedicated private management VPC `vpc-pan-byol-mgmt` (`10.200.0.0/28`), Cloud Router + Cloud NAT (outbound-only), **zero public IPs**, and an ingress firewall rule permitting `TCP/22` and `TCP/443` **strictly from IAP (`35.235.240.0/20`)**. `nic0` remains the PAN-OS management interface (`10.200.0.5`) so `gcloud compute start-iap-tunnel` works directly.
-- **Optional dataplane NICs:** Set `ENABLE_DATAPLANE_NICS=true` to also provision `vpc-pan-byol-untrust` (`10.200.1.0/28` + Cloud NAT) and `vpc-pan-byol-trust` (`10.200.2.0/28`), attach `nic1`/`nic2`, and enable IP forwarding for L3/L4 egress tests.
+- **Optional dataplane NICs:** Set `ENABLE_DATAPLANE_NICS=true` to also provision `vpc-pan-byol-untrust` (`10.200.1.0/28` + Cloud NAT) and `vpc-pan-byol-trust` (`10.200.2.0/24`), attach `nic1`/`nic2`, and enable IP forwarding for L3/L4 egress tests.
 - **Optional project-scoped org-policy overrides (`MANAGE_ORG_POLICIES=true`, default):** Designed for restricted GCP sandbox/enterprise organizations (`roles/orgpolicy.policyAdmin` required). Narrowly overrides only this project:
   - `compute.trustedImageProjects`: merges `projects/paloaltonetworksgcp-public` with inherited parent values (`inherit_from_parent = true`).
   - `compute.requireShieldedVm`: `false` (avoids Secure Boot rejections on BYOL images).
@@ -331,7 +331,37 @@ show object dynamic-address-group all
 
 > **Using `--mode=k8s` with a real GKE cluster:** `--tls-insecure` is intentionally rejected in `--mode=k8s`. To connect an in-cluster controller to `pan-byol-01`, replace the firewall's self-signed management certificate with one signed by your lab CA (including `IP:10.200.0.5` in the SAN) and mount that CA bundle via `--tls-ca-file`, with VPC connectivity allowing `TCP/443` from `pan-dag-system` Pods to `10.200.0.5`.
 
-### 4. Tear Down
+### 4. Full 3-NIC + GKE Scale & 3-Hour Soak Tests (Optional)
+
+To test real GKE egress routed through `pan-byol-01` (with `enable_dataplane_nics = true` and `enable_gke_lab = true`), keep `route_trust_egress_via_pan = false` during initial cluster creation so the 6 private `e2-standard-2` nodes bootstrap in parallel with PAN-OS first boot, then configure PAN-OS via XML API and flip `route_trust_egress_via_pan = true` to route `0.0.0.0/0` (priority `800`) to `10.200.2.5`:
+
+1. **Configure PAN-OS interfaces, routes, static SNAT, lab CA cert (`--tls-ca-file`), DAGs (`dag-app1`, `dag-scale`), Custom URL Category (`custom-allow-app1`), and fail-closed Security Policy rules (`reset-both` default deny):**
+   ```bash
+   PAN_API_KEY_FILE="<path-to-0600-key-file>" \
+     CERT_DIR="${HOME}/.pan-byol-lab-certs" \
+     ./deploy/terraform/gcp-byol-vmseries/scripts/configure-panos-lab.sh
+   ```
+2. **Deploy `pan-dag-controller` (`--mode=k8s`)** targeting `https://10.200.2.5` (the `trust` NIC Interface Management Profile) with ConfigMap `panos-ca-bundle` mounted at `--tls-ca-file=/etc/panos-ca/ca.crt`, then apply `route_trust_egress_via_pan = true`.
+3. **Test 1 — 500-Pod performance test** (`0 → 500 → 0` real `gke.gcr.io/pause` Pods in namespace `scale-test`; measures K8s PodIP assignment, `registered-ip`, `dag-scale` member-list convergence, controller metrics, and PAN-OS mgmt CPU/memory):
+   ```bash
+   GCP_ACCOUNT="<your-account>@example.com" \
+     PAN_API_KEY_FILE="<path-to-0600-key-file>" \
+     ./deploy/terraform/gcp-byol-vmseries/scripts/test-perf-500-pods.sh
+   ```
+4. **Test 2 — 3-hour long-running soak test** (`wait-for-fw`-gated Pod in namespace `app1` probing allowlisted `https://example.com/` and denied `https://www.iana.org/` every `15s` across 3 full `3600s` TTL windows):
+   ```bash
+   # Start soak Pod and verify initial allow/deny probe
+   GCP_ACCOUNT="<your-account>@example.com" \
+     AR_REPO="<region>-docker.pkg.dev/<your-gcp-project-id>/pan-dag-lab" \
+     ./deploy/terraform/gcp-byol-vmseries/scripts/test-soak-3h.sh start
+
+   # Check progress or collect final report (probes, latency percentiles, TTL refreshes, PAN-OS rule hit counts)
+   GCP_ACCOUNT="<your-account>@example.com" \
+     PAN_API_KEY_FILE="<path-to-0600-key-file>" \
+     ./deploy/terraform/gcp-byol-vmseries/scripts/test-soak-3h.sh collect
+   ```
+
+### 5. Tear Down
 
 Destroy the VM and networking resources when finished so compute/NAT charges stop immediately (add `DELETE_PROJECT=true` to also delete the dedicated project):
 ```bash

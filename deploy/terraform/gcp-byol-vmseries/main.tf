@@ -21,13 +21,26 @@ locals {
     "serviceusage.googleapis.com",
   ])
 
-  apis = var.manage_org_policies ? setunion(local.base_apis, toset(["orgpolicy.googleapis.com"])) : local.base_apis
+  org_apis = var.manage_org_policies ? toset(["orgpolicy.googleapis.com"]) : toset([])
+  gke_apis = var.enable_gke_lab ? toset([
+    "artifactregistry.googleapis.com",
+    "container.googleapis.com",
+    "logging.googleapis.com",
+    "monitoring.googleapis.com",
+  ]) : toset([])
 
-  mgmt_ip    = "10.200.0.5"
-  untrust_ip = "10.200.1.5"
-  trust_ip   = "10.200.2.5"
+  apis = setunion(local.base_apis, local.org_apis, local.gke_apis)
+
+  mgmt_ip         = "10.200.0.5"
+  untrust_ip      = "10.200.1.5"
+  trust_ip        = "10.200.2.5"
+  trust_cidr      = "10.200.2.0/24"
+  gke_pods_cidr   = "10.204.0.0/18"
+  gke_svcs_cidr   = "10.204.64.0/22"
+  gke_master_cidr = "172.16.0.0/28"
 
   fw_network_tag = "pan-byol-fw"
+  gke_node_tag   = "gke-byol-node"
   # Strip any accidental leading "admin:" so metadata always formats cleanly as "admin:<pubkey>".
   normalized_ssh_key = trimprefix(trimspace(var.admin_ssh_public_key), "admin:")
 }
@@ -208,8 +221,35 @@ resource "google_compute_subnetwork" "trust" {
   name                     = "snet-pan-byol-trust"
   region                   = var.region
   network                  = google_compute_network.trust[0].id
-  ip_cidr_range            = "10.200.2.0/28"
+  ip_cidr_range            = local.trust_cidr
   private_ip_google_access = true
+
+  secondary_ip_range {
+    range_name    = "pods-default"
+    ip_cidr_range = local.gke_pods_cidr
+  }
+
+  secondary_ip_range {
+    range_name    = "services"
+    ip_cidr_range = local.gke_svcs_cidr
+  }
+}
+
+# Temporary bootstrap egress for private GKE nodes before route_trust_egress_via_pan is flipped true.
+resource "google_compute_router" "trust_nat_router" {
+  count   = var.enable_dataplane_nics && var.enable_gke_lab ? 1 : 0
+  name    = "crtr-pan-byol-trust"
+  region  = var.region
+  network = google_compute_network.trust[0].id
+}
+
+resource "google_compute_router_nat" "trust_nat" {
+  count                              = var.enable_dataplane_nics && var.enable_gke_lab ? 1 : 0
+  name                               = "nat-pan-byol-trust"
+  router                             = google_compute_router.trust_nat_router[0].name
+  region                             = var.region
+  nat_ip_allocate_option             = "AUTO_ONLY"
+  source_subnetwork_ip_ranges_to_nat = "ALL_SUBNETWORKS_ALL_IP_RANGES"
 }
 
 resource "google_compute_firewall" "allow_trust_internal" {
@@ -219,12 +259,33 @@ resource "google_compute_firewall" "allow_trust_internal" {
   direction = "INGRESS"
   priority  = 1000
 
-  source_ranges = ["10.200.2.0/28"]
+  source_ranges = [local.trust_cidr, local.gke_pods_cidr]
   target_tags   = [local.fw_network_tag]
 
   allow {
     protocol = "all"
   }
+}
+
+# Keep Private Google Access VIP routed via default-internet-gateway when egress shifts to PAN-OS.
+resource "google_compute_route" "trust_pga_bypass" {
+  count            = var.enable_dataplane_nics && var.route_trust_egress_via_pan ? 1 : 0
+  name             = "rt-pan-byol-trust-pga"
+  network          = google_compute_network.trust[0].name
+  dest_range       = "199.36.153.8/30"
+  next_hop_gateway = "default-internet-gateway"
+  priority         = 500
+}
+
+# Route all trust-VPC internet egress through PAN-OS ethernet1/2 (10.200.2.5) with raw Pod source IPs.
+resource "google_compute_route" "trust_default_via_pan" {
+  count       = var.enable_dataplane_nics && var.route_trust_egress_via_pan ? 1 : 0
+  name        = "rt-pan-byol-trust-default-via-pan"
+  network     = google_compute_network.trust[0].name
+  dest_range  = "0.0.0.0/0"
+  next_hop_ip = local.trust_ip
+  priority    = 800
+  depends_on  = [google_compute_instance.pan_byol]
 }
 
 # ------------------------------------------------------------------------------
@@ -307,4 +368,112 @@ resource "google_iap_tunnel_instance_iam_member" "operator_iap" {
   instance = google_compute_instance.pan_byol.name
   role     = "roles/iap.tunnelResourceAccessor"
   member   = var.operator_member
+}
+
+# ------------------------------------------------------------------------------
+# 7. Optional GKE Standard Lab Cluster + Artifact Registry (in trust VPC)
+#    VPC-native, Dataplane V2, default SNAT disabled so raw Pod IPs reach PAN-OS.
+# ------------------------------------------------------------------------------
+resource "google_artifact_registry_repository" "repo" {
+  count         = var.enable_dataplane_nics && var.enable_gke_lab ? 1 : 0
+  location      = var.region
+  repository_id = "pan-dag-lab"
+  format        = "DOCKER"
+  description   = "Container images for pan-dag-controller and wait-for-fw (BYOL VM-Series lab)."
+  depends_on    = [google_project_service.apis]
+}
+
+resource "google_service_account" "gke_nodes" {
+  count        = var.enable_dataplane_nics && var.enable_gke_lab ? 1 : 0
+  account_id   = "sa-gke-byol-nodes"
+  display_name = "GKE Worker Nodes (PAN-OS BYOL Lab)"
+  depends_on   = [google_project_service.apis]
+}
+
+resource "google_project_iam_member" "gke_node_roles" {
+  for_each = var.enable_dataplane_nics && var.enable_gke_lab ? toset([
+    "roles/artifactregistry.reader",
+    "roles/logging.logWriter",
+    "roles/monitoring.metricWriter",
+    "roles/stackdriver.resourceMetadata.writer",
+  ]) : toset([])
+  project = var.project_id
+  role    = each.value
+  member  = "serviceAccount:${google_service_account.gke_nodes[0].email}"
+}
+
+resource "google_container_cluster" "gke" {
+  count    = var.enable_dataplane_nics && var.enable_gke_lab ? 1 : 0
+  name     = var.cluster_name
+  location = var.zone
+
+  network    = google_compute_network.trust[0].id
+  subnetwork = google_compute_subnetwork.trust[0].id
+
+  remove_default_node_pool = true
+  initial_node_count       = 1
+  deletion_protection      = false
+
+  datapath_provider = "ADVANCED_DATAPATH" # Dataplane V2 (Cilium/eBPF)
+
+  default_snat_status {
+    disabled = true # Preserve raw Pod source IPs outbound to PAN-OS trust interface
+  }
+
+  ip_allocation_policy {
+    cluster_secondary_range_name  = "pods-default"
+    services_secondary_range_name = "services"
+  }
+
+  private_cluster_config {
+    enable_private_nodes    = true
+    enable_private_endpoint = false
+    master_ipv4_cidr_block  = local.gke_master_cidr
+  }
+
+  workload_identity_config {
+    workload_pool = "${var.project_id}.svc.id.goog"
+  }
+
+  enable_shielded_nodes = true
+
+  release_channel {
+    channel = "REGULAR"
+  }
+
+  depends_on = [
+    google_project_service.apis,
+    google_compute_router_nat.trust_nat,
+    google_org_policy_policy.trusted_image_projects,
+    google_project_iam_member.gke_node_roles,
+  ]
+}
+
+resource "google_container_node_pool" "primary" {
+  count      = var.enable_dataplane_nics && var.enable_gke_lab ? 1 : 0
+  name       = "np-default"
+  location   = var.zone
+  cluster    = google_container_cluster.gke[0].name
+  node_count = var.gke_node_count
+
+  max_pods_per_node = var.gke_max_pods_per_node
+
+  node_config {
+    machine_type    = var.gke_machine_type
+    disk_size_gb    = 50
+    disk_type       = "pd-balanced"
+    image_type      = "COS_CONTAINERD"
+    service_account = google_service_account.gke_nodes[0].email
+    oauth_scopes    = ["https://www.googleapis.com/auth/cloud-platform"]
+    tags            = [local.gke_node_tag]
+
+    shielded_instance_config {
+      enable_secure_boot          = true
+      enable_integrity_monitoring = true
+    }
+
+    workload_metadata_config {
+      mode = "GKE_METADATA"
+    }
+  }
 }

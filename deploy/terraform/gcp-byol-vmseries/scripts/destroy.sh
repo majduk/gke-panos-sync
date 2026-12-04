@@ -47,5 +47,6 @@ if [[ "${DELETE_PROJECT}" == "true" ]]; then
   gcloud projects delete "${PROJECT_ID}" --account="${GCP_ACCOUNT}" --quiet
 fi
 
+rm -f "${TF_DIR}/.kubeconfig-byol-lab"
 popd >/dev/null
 echo "==> Teardown complete."
